@@ -86,7 +86,9 @@ const OPERATIONS = {
   // get_contacts: returns up to `limit` contacts, newest first.
   async get_contacts({ data, svcKey }) {
     const limit = Math.min(parseInt(data.limit, 10) || 500, 1000);
-    const url = `${SUPABASE_URL}/rest/v1/contacts?select=${CONTACTS_SELECT}&order=created_at.desc&limit=${limit}`;
+    // CRM Stage 4C (Chief 504): CRM-created buyer/seller/lender people are listed in the CRM page by kind;
+    // the existing Admin Contacts list keeps showing only manual/other contacts.
+    const url = `${SUPABASE_URL}/rest/v1/contacts?select=${CONTACTS_SELECT}&or=(kind.is.null,kind.not.in.(buyer,seller,lender))&order=created_at.desc&limit=${limit}`;
     const res = await fetch(url, {
       headers: {
         'apikey': svcKey,

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Torque Hub CRM</title>
+<style>
+:root{--bg:#f6f7f9;--fg:#111;--mut:#666;--card:#fff;--line:#ddd;--acc:#c8102e;--warn:#9a6700}
+@media (prefers-color-scheme:dark){:root{--bg:#121417;--fg:#eee;--mut:#9aa;--card:#1b1e22;--line:#333;--acc:#ff5a6e;--warn:#e3b341}}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+header h1{font-size:16px;margin:0 12px 0 0}
+button{font:inherit;padding:6px 10px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;cursor:pointer}
+button.on{border-color:var(--acc);color:var(--acc)} button.danger{background:var(--acc);color:#fff;border-color:var(--acc)}
+main{display:grid;grid-template-columns:minmax(260px,1fr) 2fr;gap:12px;padding:12px} @media(max-width:800px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;overflow-x:auto}
+.row{padding:8px;border-bottom:1px solid var(--line);cursor:pointer} .row:hover{background:rgba(127,127,127,.08)}
+.mut{color:var(--mut)} .tag{display:inline-block;padding:1px 6px;border:1px solid var(--line);border-radius:10px;font-size:12px;margin-right:4px}
+.warn{color:var(--warn)} pre{white-space:pre-wrap;background:rgba(127,127,127,.08);padding:8px;border-radius:6px}
+</style></head>
+<body>
+<header><h1>Torque Hub CRM</h1>
+<button data-view="inbox" class="on">Inbox</button><button data-view="exceptions">Exceptions</button><button data-view="contacts">Contacts</button>
+<span id="who" class="mut"></span><a href="/mfa.html" style="margin-left:auto;color:var(--acc)">Security (MFA)</a></header>
+<main><section class="card" id="list"></section><section class="card" id="detail"><p class="mut">Select an item.</p></section></main>
+<script>
+'use strict';
+// All data is rendered with textContent (never innerHTML). Every action is authorized server-side in /.netlify/functions/crm.
+const LABELS = { provider_accepted_not_confirmed_received: 'Provider accepted (lender receipt not confirmed)', failed: 'Failed',
+  outcome_unknown_reconcile: 'Outcome unknown — reconcile manually', claimed_for_send: 'Claimed for send', awaiting_owner: 'Awaiting Owner approval',
+  owner_approved: 'Owner approved — not sent', policy_held: 'Held by copy policy', sending: 'Sending / outcome pending', sent: 'Sent', draft: 'Draft',
+  owner_reported_sent_not_provider_attested: 'Owner-reported sent (not provider-attested)', reported: 'Owner-reported (not provider-attested)' };
+// Database refusals shown in plain words (authority is decided server-side; these are only labels).
+const DENIALS = { aal2_required: 'This action needs an MFA-verified session. Open Security (MFA) and verify with your authenticator code.',
+  owner_only: 'Only the Owner can do this.', no_principal: 'Your sign-in is not set up for the CRM.', session_not_active: 'Your session has ended. Sign in again.',
+  token_expired: 'Your session has expired. Sign in again.', not_permitted: 'Your role cannot do this.' };
+function token() {
+  const t = localStorage.getItem('torquehub_token'); const exp = parseInt(localStorage.getItem('torquehub_expires_at') || '0', 10);
+  if (!t || Date.now() > exp - 60000) { location.href = '/'; return null; }   // Admin home refreshes/re-authenticates the session
+  return t;
+}
+async function api(operation, data) {
+  const t = token(); if (!t) throw new Error('session expired');
+  const r = await fetch('/.netlify/functions/crm', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + t }, body: JSON.stringify({ operation, data: data || {} }) });
+  let j = null; try { j = await r.json(); } catch (_) {}
+  if (!r.ok) { const m = (j && (j.error || (j.details || []).join(', '))) || ('HTTP ' + r.status); throw new Error(DENIALS[m] || m); }
+  return j;
+}
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = String(text); if (cls) e.className = cls; return e; }
+function kv(parent, k, v) { const p = el('div'); p.append(el('span', k + ': ', 'mut'), el('span', v == null ? '—' : v)); parent.append(p); }
+function btn(label, fn, cls) { const b = el('button', label, cls); b.onclick = async () => { b.disabled = true; try { await fn(); } catch (e) { alert(label + ' failed: ' + e.message); } finally { b.disabled = false; } }; return b; }
+let ME = { role: '' };
+async function showInbox() {
+  const list = document.getElementById('list'); list.replaceChildren(el('p', 'Loading…', 'mut'));
+  const { items } = await api('inbox'); list.replaceChildren();
+  if (!items.length) list.append(el('p', 'No CRM opportunities yet.', 'mut'));
+  for (const it of items) {
+    const r = el('div', null, 'row'); r.append(el('strong', it.contact_name || '(no linked contact)'));
+    const m = el('div', null, 'mut'); m.append(el('span', it.pipeline, 'tag'), el('span', it.stock || 'no unit', 'tag'));
+    if (it.financing_selected) m.append(el('span', 'financing', 'tag')); if (it.review_needed) m.append(el('span', 'review: ' + (it.review_reason || ''), 'tag warn'));
+    if (it.route) m.append(el('span', 'route: ' + it.route, 'tag')); if (it.latest_draft_state) m.append(el('span', LABELS[it.latest_draft_state] || it.latest_draft_state, 'tag'));
+    r.append(m); r.onclick = () => showDetail(it.id); list.append(r);
+  }
+}
+async function showDetail(id) {
+  const d = document.getElementById('detail'); d.replaceChildren(el('p', 'Loading…', 'mut'));
+  const x = await api('detail', { opportunity_id: id }); d.replaceChildren();
+  d.append(el('h2', (x.contact && x.contact.name) || 'Opportunity'));
+  kv(d, 'Pipeline / stage', x.opportunity.pipeline + ' / ' + x.opportunity.stage); kv(d, 'Financing selected', String(x.opportunity.financing_selected));
+  if (x.opportunity.review_needed) kv(d, 'Review needed', x.opportunity.review_reason);
+  if (x.unit) kv(d, 'Unit', [x.unit.stock, x.unit.year, x.unit.make, x.unit.model, '— ' + x.unit.dealer].filter(Boolean).join(' '));
+  if (x.routing) { kv(d, 'Routing', x.routing.decision + ' (' + x.routing.basis + ')'); if (x.routing.recipient) kv(d, 'Lender', x.routing.recipient.name + ' — ' + x.routing.recipient.status); kv(d, 'Dealer roster', x.routing.roster); }
+  d.append(el('h3', 'Applications (' + x.inquiries.length + ')'));
+  if (!x.finance_included) d.append(el('p', 'Financial application fields are shown only to the Owner on an MFA sign-in.', 'mut'));
+  for (const i of x.inquiries) {
+    const c = el('div', null, 'card'); kv(c, 'Received', i.received_at); kv(c, 'Match', i.match_state); kv(c, 'Source', i.lead && i.lead.source);
+    for (const [k, v] of Object.entries(i.lead || {})) if (!['source'].includes(k)) kv(c, k, v);
+    if (x.unit && x.opportunity.financing_selected) c.append(btn('Draft lender email (Gary)', async () => { const r = await api('create_draft', { opportunity_id: id, inquiry_id: i.id }); if (!r.policy.pass) alert('Draft held by copy policy: ' + r.policy.violations.map(v => v.rule + ' ' + v.detail).join('; ')); showDetail(id); }));
+    d.append(c);
+  }
+  d.append(el('h3', 'Lender drafts'));
+  for (const dr of x.drafts) {
+    const c = el('div', null, 'card');
+    kv(c, 'State', LABELS[dr.state] || dr.state); kv(c, 'Version', dr.version); kv(c, 'From', dr.from); kv(c, 'To', (dr.to || []).join(', ')); kv(c, 'Cc', (dr.cc || []).join(', '));
+    kv(c, 'Subject', dr.subject); c.append(el('pre', dr.body)); kv(c, 'Content hash', dr.current_hash); kv(c, 'Approved hash', dr.approval_hash);
+    if (dr.delivery) { kv(c, 'Delivery', LABELS[dr.delivery.label] || dr.delivery.label); kv(c, 'Provider message id', dr.delivery.provider_message_id); }
+    if (ME.owner_actions_allowed && dr.state === 'awaiting_owner')
+      c.append(btn('Approve this exact version', async () => { await api('approve_draft', { draft_id: dr.id, presented_hash: dr.current_hash }); showDetail(id); }));
+    if (ME.owner_actions_allowed && dr.state === 'owner_approved')
+      c.append(btn('Send…', async () => { if (prompt('Type SEND to email ' + (dr.to || []).join(', ') + ' now') !== 'SEND') return; const r = await api('send_draft', { draft_id: dr.id, opportunity_id: id, confirm: 'SEND' }); alert(r.ok ? 'Provider accepted. Lender receipt is not confirmed.' : r.error); showDetail(id); }, 'danger'));
+    if (ME.owner_actions_allowed && dr.delivery && dr.delivery.label === 'outcome_unknown_reconcile') {
+      c.append(btn('Reconcile: provider shows SENT', async () => { const pid = prompt('Provider message id from the Resend dashboard (recorded as Owner-reported, not provider-attested):'); if (!pid) return; await api('reconcile_send', { draft_id: dr.id, outcome: 'sent', provider_message_id: pid }); showDetail(id); }));
+      c.append(btn('Reconcile: NOT sent', async () => { await api('reconcile_send', { draft_id: dr.id, outcome: 'failed', note: 'owner: not in provider log' }); showDetail(id); }));
+    }
+    d.append(c);
+  }
+  d.append(el('h3', 'Activity'));
+  for (const a of x.activities) d.append(el('div', a.occurred_at + ' — ' + a.kind + ' — ' + (LABELS[a.label] || a.label)));
+}
+async function showExceptions() {
+  const list = document.getElementById('list'); list.replaceChildren(el('p', 'Loading…', 'mut'));
+  const x = await api('exceptions'); list.replaceChildren();
+  const sec = (t) => list.append(el('h3', t));
+  sec('Intake'); kv(list, 'Pending in queue', x.queue_pending);
+  if (ME.owner_actions_allowed) list.append(btn('Process next queued lead (manual, 1)', async () => { const r = await api('process_queue', { limit: 1 }); alert(JSON.stringify(r)); showExceptions(); }));
+  for (const q of x.queue) list.append(el('div', q.state + ' — attempts ' + q.attempts + ' — ' + (q.last_error || ''), 'warn'));
+  sec('Ambiguous contacts'); for (const a of x.ambiguous_contacts) { const r = el('div', a.received_at + ' — ' + a.reason, 'row'); r.onclick = () => showDetail(a.opportunity_id); list.append(r); }
+  sec('Held drafts / deliveries'); for (const h of x.held_drafts) list.append(el('div', 'Draft held by copy policy: ' + h.draft_id));
+  for (const dl of x.deliveries_needing_action) list.append(el('div', (LABELS[dl.label] || dl.label) + ' — draft ' + dl.draft_id, 'warn'));
+  for (const c of (x.expired_unrecorded_claims || [])) list.append(el('div', 'Send claimed but no outcome recorded (claim expired) — reconcile draft ' + c.draft_id, 'warn'));
+  sec('Lender recipients');
+  for (const r of x.recipients) { const row = el('div', r.name + ' — ' + r.status); if (ME.owner_actions_allowed && r.status === 'pending_verification') row.append(btn('Verify…', async () => { const s = prompt('Verification source (e.g. owner_attestation: confirmed address with lender):'); if (!s) return; await api('verify_recipient', { recipient_id: r.id, source: s }); showExceptions(); })); list.append(row); }
+  sec('Lender assignments');
+  for (const a of x.lenders) { const row = el('div', a.dealer + ' → ' + a.lender + ' — ' + a.status + (a.tts ? ' (TTS: contract basis required)' : ''));
+    if (ME.owner_actions_allowed && a.status === 'pending_owner_approval') row.append(btn('Activate…', async () => { const ref = prompt('Owner approval reference:'); if (!ref) return; const c = a.tts ? prompt('TTS contractual-basis reference:') : null; if (a.tts && !c) return; await api('activate_assignment', { assignment_id: a.assignment_id, approval_ref: ref, contract_ref: c }); showExceptions(); }));
+    list.append(row); }
+}
+async function showContacts() {
+  const list = document.getElementById('list'); list.replaceChildren();
+  for (const k of ['buyer', 'seller', 'lender']) list.append(btn(k[0].toUpperCase() + k.slice(1) + 's', async () => {
+    const { contacts } = await api('contacts', { kind: k }); const out = document.getElementById('detail'); out.replaceChildren(el('h2', k + ' contacts (' + contacts.length + ')'));
+    for (const c of contacts) out.append(el('div', [c.name, c.phone, c.email].filter(Boolean).join(' — '), 'row')); }));
+  list.append(el('p', 'Manual/other contacts stay in the main Admin Contacts list.', 'mut'));
+}
+document.querySelectorAll('header button[data-view]').forEach((b) => b.onclick = () => {
+  document.querySelectorAll('header button[data-view]').forEach((x) => x.classList.toggle('on', x === b));
+  ({ inbox: showInbox, exceptions: showExceptions, contacts: showContacts })[b.dataset.view]().catch((e) => alert(e.message));
+});
+(async () => { try { ME = await api('me'); document.getElementById('who').textContent = 'Role: ' + ME.role + ' · ' + ME.aal + (ME.owner_actions_allowed || ME.role !== 'owner' ? '' : ' · Owner actions need MFA') + (ME.send_enabled ? '' : ' · sending disabled'); await showInbox(); } catch (e) { document.getElementById('list').replaceChildren(el('p', e.message, 'warn')); } })();
+</script>
+</body></html>
