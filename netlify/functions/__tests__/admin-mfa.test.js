@@ -143,9 +143,9 @@ test('M14 mfa-client.js: no storage of secrets, no logging, writes only the thre
   assert.match(j, /const order = \['token', 'refresh', 'expires'\]/); assert.deepEqual(Object.keys(M.KEYS).sort(), ['expires', 'refresh', 'token']);
 });
 
-test('M15 crm.html links to Security (MFA) and explains aal2_required with it; still no keys/innerHTML', () => {
+test('M15 crm.html (CRM sign-in = ADMIN password, aal1; Chief 1 Dec 3): plain aal2_required wording, no MFA link; still no keys/innerHTML', () => {
   const h = fs.readFileSync(path.join(ROOT, 'crm.html'), 'utf8');
-  assert.match(h, /href="\/mfa\.html"/); assert.match(h, /aal2_required: '[^']*Security \(MFA\)/);
+  assert.ok(!/href="\/mfa\.html"/.test(h)); assert.match(h, /aal2_required: 'This action needs a stronger sign-in level/);
   assert.ok(!/eyJ[A-Za-z0-9_-]{10,}/.test(h)); assert.ok(!/\.innerHTML\s*=/.test(h));
 });
 

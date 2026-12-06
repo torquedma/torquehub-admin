@@ -89,6 +89,20 @@ const OPS = {
   async verify_recipient({ rpc, data }) {
     return json(200, { result: await rpc('crm_api_verify_recipient', { p_recipient: data.recipient_id, p_source: String(data.source || '') }) });
   },
+  async record_activity({ rpc, data }) {                                    // WF1: manual dealer/lender routing, calls, texts, notes (Owner-reported)
+    return json(200, { activity_id: await rpc('crm_api_record_activity', { p_opportunity: data.opportunity_id, p_kind: String(data.kind || ''),
+      p_method: data.method == null ? null : String(data.method), p_recipient: data.recipient == null ? null : String(data.recipient),
+      p_body: data.body == null ? null : String(data.body), p_occurred_at: data.occurred_at || null }) });
+  },
+  async set_stage({ rpc, data }) {                                          // WF1: stage, outcome reason, follow-up date (expected stage = concurrency guard)
+    return json(200, await rpc('crm_api_set_stage', { p_opportunity: data.opportunity_id, p_expected_stage: String(data.expected_stage || ''),
+      p_stage: String(data.stage || ''), p_outcome_reason: data.outcome_reason == null ? null : String(data.outcome_reason),
+      p_next_action_at: data.next_action_at || null, p_clear_next_action: data.clear_next_action === true }));
+  },
+  async activate_assignments_bulk({ rpc, data }) {                          // WF1: verified, non-TTS rows only (enforced in SQL)
+    const ids = Array.isArray(data.assignment_ids) ? data.assignment_ids.map(String).slice(0, 50) : [];
+    return json(200, await rpc('crm_api_activate_assignments_bulk', { p_assignments: ids, p_approval_ref: String(data.approval_ref || '') }));
+  },
   async activate_assignment({ rpc, data }) {
     return json(200, { result: await rpc('crm_api_activate_assignment', { p_assignment: data.assignment_id, p_approval_ref: String(data.approval_ref || ''), p_contract_ref: data.contract_ref || null }) });
   },

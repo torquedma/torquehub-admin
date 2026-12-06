@@ -2,23 +2,28 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Torque Hub CRM</title>
 <style>
-:root{--bg:#f6f7f9;--fg:#111;--mut:#666;--card:#fff;--line:#ddd;--acc:#c8102e;--warn:#9a6700}
-@media (prefers-color-scheme:dark){:root{--bg:#121417;--fg:#eee;--mut:#9aa;--card:#1b1e22;--line:#333;--acc:#ff5a6e;--warn:#e3b341}}
+:root{--bg:#f6f7f9;--fg:#111;--mut:#666;--card:#fff;--line:#ddd;--acc:#c8102e;--warn:#9a6700;--ok:#1a7f37}
+@media (prefers-color-scheme:dark){:root{--bg:#121417;--fg:#eee;--mut:#9aa;--card:#1b1e22;--line:#333;--acc:#ff5a6e;--warn:#e3b341;--ok:#3fb950}}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--fg)}
 header{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
 header h1{font-size:16px;margin:0 12px 0 0}
-button{font:inherit;padding:6px 10px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;cursor:pointer}
-button.on{border-color:var(--acc);color:var(--acc)} button.danger{background:var(--acc);color:#fff;border-color:var(--acc)}
+button,select,input,textarea{font:inherit;padding:6px 10px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px}
+button{cursor:pointer} button.on{border-color:var(--acc);color:var(--acc)} button.danger{background:var(--acc);color:#fff;border-color:var(--acc)}
 main{display:grid;grid-template-columns:minmax(260px,1fr) 2fr;gap:12px;padding:12px} @media(max-width:800px){main{grid-template-columns:1fr}}
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;overflow-x:auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;overflow-x:auto;margin-bottom:8px}
 .row{padding:8px;border-bottom:1px solid var(--line);cursor:pointer} .row:hover{background:rgba(127,127,127,.08)}
 .mut{color:var(--mut)} .tag{display:inline-block;padding:1px 6px;border:1px solid var(--line);border-radius:10px;font-size:12px;margin-right:4px}
-.warn{color:var(--warn)} pre{white-space:pre-wrap;background:rgba(127,127,127,.08);padding:8px;border-radius:6px}
+.warn{color:var(--warn)} .okc{color:var(--ok)} pre{white-space:pre-wrap;background:rgba(127,127,127,.08);padding:8px;border-radius:6px}
+.badge{background:var(--acc);color:#fff;border-radius:10px;padding:1px 8px;font-size:12px} .big{font-size:20px;font-weight:600}
+#banner:empty{display:none} #banner{margin:8px 12px 0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.form{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0}
 </style></head>
 <body>
 <header><h1>Torque Hub CRM</h1>
 <button data-view="inbox" class="on">Inbox</button><button data-view="exceptions">Exceptions</button><button data-view="contacts">Contacts</button>
-<span id="who" class="mut"></span><a href="/mfa.html" style="margin-left:auto;color:var(--acc)">Security (MFA)</a></header>
+<button id="refresh">Refresh</button><span id="newbadge"></span>
+<span id="who" class="mut"></span></header>
+<div id="banner"></div>
 <main><section class="card" id="list"></section><section class="card" id="detail"><p class="mut">Select an item.</p></section></main>
 <script>
 'use strict';
@@ -26,90 +31,186 @@ main{display:grid;grid-template-columns:minmax(260px,1fr) 2fr;gap:12px;padding:1
 const LABELS = { provider_accepted_not_confirmed_received: 'Provider accepted (lender receipt not confirmed)', failed: 'Failed',
   outcome_unknown_reconcile: 'Outcome unknown — reconcile manually', claimed_for_send: 'Claimed for send', awaiting_owner: 'Awaiting Owner approval',
   owner_approved: 'Owner approved — not sent', policy_held: 'Held by copy policy', sending: 'Sending / outcome pending', sent: 'Sent', draft: 'Draft',
-  owner_reported_sent_not_provider_attested: 'Owner-reported sent (not provider-attested)', reported: 'Owner-reported (not provider-attested)' };
+  owner_reported_sent_not_provider_attested: 'Owner-reported sent (not provider-attested)', reported: 'Owner-reported' };
+const STAGES = { new: 'New', contact_attempted: 'Tried to reach', contacted: 'Contacted', qualified: 'Qualified', financing_negotiation: 'Financing',
+  won: 'Won', lost: 'Lost', nurture: 'Nurture', inventory_evaluating: 'Evaluating inventory', terms_discussed: 'Terms discussed',
+  onboarded_listed: 'Onboarded / listed', sold: 'Sold', partnership_review: 'Partnership review', approved: 'Approved', declined: 'Declined' };
+const TERMINAL = ['won', 'lost', 'sold', 'declined'];
+const KINDS = { note: 'Note', call: 'Call', text: 'Text', email: 'E-mail', seller_notification: 'Routed to dealer', lender_copy: 'Routed to lender',
+  stage_change: 'Stage change', review_decision: 'Review decision' };
+const SOURCES = { torque_hub_marketplace: 'Facebook Marketplace' };
+const sourceLabel = (s) => SOURCES[s] || s || '';
 // Database refusals shown in plain words (authority is decided server-side; these are only labels).
-const DENIALS = { aal2_required: 'This action needs an MFA-verified session. Open Security (MFA) and verify with your authenticator code.',
+const DENIALS = { aal2_required: 'This action needs a stronger sign-in level. Ask the administrator.',
   owner_only: 'Only the Owner can do this.', no_principal: 'Your sign-in is not set up for the CRM.', session_not_active: 'Your session has ended. Sign in again.',
-  token_expired: 'Your session has expired. Sign in again.', not_permitted: 'Your role cannot do this.' };
+  token_expired: 'Your session has expired. Sign in again.', not_permitted: 'Your role cannot do this.',
+  processing_on_hold: 'Processing is on hold until the first-lead check is complete.', stage_changed_reload: 'Someone changed this lead. It has been reloaded — please try again.',
+  outcome_reason_required: 'Give a reason when closing a lead.', routing_needs_method_and_recipient: 'Choose how it was sent and to whom.', note_body_required: 'Write the note first.' };
 function token() {
   const t = localStorage.getItem('torquehub_token'); const exp = parseInt(localStorage.getItem('torquehub_expires_at') || '0', 10);
   if (!t || Date.now() > exp - 60000) { location.href = '/'; return null; }   // Admin home refreshes/re-authenticates the session
   return t;
 }
+function denial(m) { for (const k of Object.keys(DENIALS)) if (String(m).includes(k)) return DENIALS[k]; return m; }
 async function api(operation, data) {
   const t = token(); if (!t) throw new Error('session expired');
   const r = await fetch('/.netlify/functions/crm', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + t }, body: JSON.stringify({ operation, data: data || {} }) });
   let j = null; try { j = await r.json(); } catch (_) {}
-  if (!r.ok) { const m = (j && (j.error || (j.details || []).join(', '))) || ('HTTP ' + r.status); throw new Error(DENIALS[m] || m); }
+  if (!r.ok) { const m = (j && (j.error || (j.details || []).join(', '))) || ('HTTP ' + r.status); throw new Error(denial(m)); }
   return j;
 }
 function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = String(text); if (cls) e.className = cls; return e; }
 function kv(parent, k, v) { const p = el('div'); p.append(el('span', k + ': ', 'mut'), el('span', v == null ? '—' : v)); parent.append(p); }
-function btn(label, fn, cls) { const b = el('button', label, cls); b.onclick = async () => { b.disabled = true; try { await fn(); } catch (e) { alert(label + ' failed: ' + e.message); } finally { b.disabled = false; } }; return b; }
-let ME = { role: '' };
+function btn(label, fn, cls) { const b = el('button', label, cls); b.onclick = async () => { b.disabled = true; try { await fn(); } catch (e) { say(label + ' failed: ' + e.message, 'warn'); } finally { b.disabled = false; } }; return b; }
+function sel(options, value) { const s = el('select'); for (const [v, t] of options) { const o = el('option', t); o.value = v; if (v === value) o.selected = true; s.append(o); } return s; }
+function input(type, placeholder) { const i = el('input'); i.type = type; if (placeholder) i.placeholder = placeholder; return i; }
+function say(text, cls) { const b = document.getElementById('banner'); b.replaceChildren(el('div', text, cls || '')); }
+function fmt(ts) { if (!ts) return '—'; const d = new Date(ts); return isNaN(d) ? String(ts) : d.toLocaleString(); }
+let ME = { role: '' }; let VIEW = 'inbox'; let FILTER = 'open';
+
+// ---- processing on open / Refresh (only when the Owner has released processing) ----
+function processedLines(r) {
+  if (r.busy) return ['Another window is processing leads right now. Press Refresh in a moment.'];
+  const out = (r.processed || []).map((p) => 'Processed: ' + (p.name || '(no name)') + ' — ' + [p.unit, p.stock ? '(' + p.stock + ')' : null].filter(Boolean).join(' ')
+    + (p.dealer ? ' — ' + p.dealer : '') + ' — ' + (p.pipeline === 'buyer' ? 'new buyer' : p.pipeline) + (p.financing ? ', financing yes' : '')
+    + (p.source ? ' — ' + sourceLabel(p.source) : '') + (p.review_reason ? ' — needs review (' + p.review_reason + ')' : ''));
+  if (r.retrying || r.dead) out.push((r.retrying + r.dead) + ' lead(s) need attention — see Exceptions.');
+  return out;
+}
+async function processOnOpen() {
+  if (!(ME.processing_enabled && ME.owner_actions_allowed)) return;
+  try { const r = await api('process_queue', { limit: 25 }); const lines = processedLines(r);
+    if (lines.length) { const b = document.getElementById('banner'); b.replaceChildren(); for (const l of lines) b.append(el('div', l, /attention|Another/.test(l) ? 'warn' : 'okc')); }
+  } catch (e) { say(e.message, 'warn'); }
+}
+async function refreshBadge(items) {
+  const n = (items || []).filter((it) => it.stage === 'new').length;
+  const b = document.getElementById('newbadge'); b.replaceChildren(); if (n) b.append(el('span', n + ' new', 'badge'));
+  document.title = (n ? '(' + n + ') ' : '') + 'Torque Hub CRM';
+}
+
 async function showInbox() {
   const list = document.getElementById('list'); list.replaceChildren(el('p', 'Loading…', 'mut'));
-  const { items } = await api('inbox'); list.replaceChildren();
-  if (!items.length) list.append(el('p', 'No CRM opportunities yet.', 'mut'));
-  for (const it of items) {
+  const { items } = await api('inbox'); list.replaceChildren(); refreshBadge(items);
+  const f = el('div', null, 'form'); f.append(btn('Open', async () => { FILTER = 'open'; await showInbox(); }, FILTER === 'open' ? 'on' : ''), btn('All', async () => { FILTER = 'all'; await showInbox(); }, FILTER === 'all' ? 'on' : ''));
+  list.append(f);
+  const shown = items.filter((it) => FILTER === 'all' || it.open !== false)
+    .sort((a, b) => (b.follow_up_due === true) - (a.follow_up_due === true) || String(b.latest_at || '').localeCompare(String(a.latest_at || '')));
+  if (!shown.length) list.append(el('p', FILTER === 'open' ? 'No open leads.' : 'No CRM opportunities yet.', 'mut'));
+  for (const it of shown) {
     const r = el('div', null, 'row'); r.append(el('strong', it.contact_name || '(no linked contact)'));
-    const m = el('div', null, 'mut'); m.append(el('span', it.pipeline, 'tag'), el('span', it.stock || 'no unit', 'tag'));
+    const m = el('div', null, 'mut'); m.append(el('span', STAGES[it.stage] || it.stage, 'tag'), el('span', it.stock || 'no unit', 'tag'));
+    if (it.marketplace) m.append(el('span', 'Facebook Marketplace', 'tag'));
+    if (it.follow_up_due) m.append(el('span', 'follow-up due', 'tag warn'));
     if (it.financing_selected) m.append(el('span', 'financing', 'tag')); if (it.review_needed) m.append(el('span', 'review: ' + (it.review_reason || ''), 'tag warn'));
     if (it.route) m.append(el('span', 'route: ' + it.route, 'tag')); if (it.latest_draft_state) m.append(el('span', LABELS[it.latest_draft_state] || it.latest_draft_state, 'tag'));
     r.append(m); r.onclick = () => showDetail(it.id); list.append(r);
   }
 }
+
+function workflowCard(d, x, id) {
+  const o = x.opportunity; const c = el('div', null, 'card'); c.append(el('h3', 'Status and follow-up'));
+  const stage = sel((x.stages || []).map((s) => [s, STAGES[s] || s]), o.stage); const reason = input('text', 'Reason (needed for Won / Lost)'); reason.value = o.outcome_reason || '';
+  const next = input('date'); if (o.next_action_at) next.value = String(o.next_action_at).slice(0, 10);
+  const f1 = el('div', null, 'form'); f1.append(el('span', 'Stage', 'mut'), stage, reason, el('span', 'Follow-up', 'mut'), next);
+  f1.append(btn('Save', async () => {
+    await api('set_stage', { opportunity_id: id, expected_stage: o.stage, stage: stage.value, outcome_reason: reason.value || null,
+      next_action_at: next.value ? next.value + 'T13:00:00Z' : null, clear_next_action: !next.value && !!o.next_action_at });
+    say('Saved.', 'okc'); await showDetail(id);
+  }));
+  c.append(f1);
+  const unit = x.unit || {}; const lender = x.routing && x.routing.recipient ? x.routing.recipient.name : '';
+  const methods = [['phone', 'Phone'], ['email', 'E-mail'], ['text', 'Text'], ['messenger', 'Messenger'], ['in_person', 'In person'], ['other', 'Other']];
+  const route = (kind, label, who) => { const f = el('div', null, 'form'); const m = sel(methods, 'phone'); const r = input('text', 'To whom'); r.value = who || ''; const n = input('text', 'Note (optional)');
+    f.append(el('strong', label), m, r, n, btn('Record', async () => { await api('record_activity', { opportunity_id: id, kind, method: m.value, recipient: r.value, body: n.value || null }); say(label + ' recorded.', 'okc'); await showDetail(id); })); return f; };
+  c.append(route('seller_notification', 'Routed to dealer', unit.dealer), route('lender_copy', 'Routed to lender', lender));
+  const fl = el('div', null, 'form'); const kind = sel([['note', 'Note'], ['call', 'Call'], ['text', 'Text'], ['email', 'E-mail']], 'note'); const body = el('textarea'); body.rows = 2; body.placeholder = 'What happened?';
+  fl.append(kind, body, btn('Add', async () => { await api('record_activity', { opportunity_id: id, kind: kind.value, method: null, recipient: null, body: body.value }); say('Added.', 'okc'); await showDetail(id); }));
+  c.append(fl); d.append(c);
+}
+
 async function showDetail(id) {
   const d = document.getElementById('detail'); d.replaceChildren(el('p', 'Loading…', 'mut'));
   const x = await api('detail', { opportunity_id: id }); d.replaceChildren();
   d.append(el('h2', (x.contact && x.contact.name) || 'Opportunity'));
-  kv(d, 'Pipeline / stage', x.opportunity.pipeline + ' / ' + x.opportunity.stage); kv(d, 'Financing selected', String(x.opportunity.financing_selected));
+  kv(d, 'Pipeline / stage', x.opportunity.pipeline + ' / ' + (STAGES[x.opportunity.stage] || x.opportunity.stage)); kv(d, 'Financing selected', String(x.opportunity.financing_selected));
+  if (x.opportunity.next_action_at) kv(d, 'Follow-up', fmt(x.opportunity.next_action_at)); if (x.opportunity.outcome_reason) kv(d, 'Outcome', x.opportunity.outcome_reason);
   if (x.opportunity.review_needed) kv(d, 'Review needed', x.opportunity.review_reason);
-  if (x.unit) kv(d, 'Unit', [x.unit.stock, x.unit.year, x.unit.make, x.unit.model, '— ' + x.unit.dealer].filter(Boolean).join(' '));
+  if (x.unit) kv(d, 'Unit', [x.unit.stock, x.unit.year, x.unit.make, x.unit.model, '— ' + x.unit.dealer].filter(Boolean).join(' ') + (x.unit.sold ? ' (SOLD)' : ''));
   if (x.routing) { kv(d, 'Routing', x.routing.decision + ' (' + x.routing.basis + ')'); if (x.routing.recipient) kv(d, 'Lender', x.routing.recipient.name + ' — ' + x.routing.recipient.status); kv(d, 'Dealer roster', x.routing.roster); }
-  d.append(el('h3', 'Applications (' + x.inquiries.length + ')'));
-  if (!x.finance_included) d.append(el('p', 'Financial application fields are shown only to the Owner on an MFA sign-in.', 'mut'));
-  for (const i of x.inquiries) {
-    const c = el('div', null, 'card'); kv(c, 'Received', i.received_at); kv(c, 'Match', i.match_state); kv(c, 'Source', i.lead && i.lead.source);
-    for (const [k, v] of Object.entries(i.lead || {})) if (!['source'].includes(k)) kv(c, k, v);
-    if (x.unit && x.opportunity.financing_selected) c.append(btn('Draft lender email (Gary)', async () => { const r = await api('create_draft', { opportunity_id: id, inquiry_id: i.id }); if (!r.policy.pass) alert('Draft held by copy policy: ' + r.policy.violations.map(v => v.rule + ' ' + v.detail).join('; ')); showDetail(id); }));
+  for (const m of (x.marketplace || [])) {
+    const c = el('div', null, 'card'); c.append(el('h3', 'Facebook Marketplace'));
+    kv(c, 'Buyer (Facebook name)', m.buyer_display_name); kv(c, 'Listing', m.listing_title); kv(c, 'Hub unit match', m.inventory_match + (m.stock_candidates ? ' — ' + m.stock_candidates.join(', ') : ''));
+    if (m.thread_status === 'buyer_left') kv(c, 'Conversation', 'Buyer left the conversation');
+    kv(c, 'Last buyer message', (m.last_buyer_message || '—') + (m.last_buyer_message_at ? ' (' + fmt(m.last_buyer_message_at) + ')' : ''));
+    if (m.last_account_message) kv(c, 'Our last reply', m.last_account_message);
+    kv(c, 'Leads Log record', m.leads_log_record + ' (find the conversation in the Marketplace inbox)');
+    if (m.needs_reconciliation) kv(c, 'Needs reconciliation', m.reconciliation_note || 'May be the same buyer as another record — not merged');
     d.append(c);
   }
-  d.append(el('h3', 'Lender drafts'));
+  workflowCard(d, x, id);
+  d.append(el('h3', 'Applications (' + x.inquiries.length + ')'));
+  if (!x.finance_included) d.append(el('p', 'Financial details are hidden for this sign-in.', 'mut'));
+  for (const i of x.inquiries) {
+    const c = el('div', null, 'card'); kv(c, 'Received', fmt(i.received_at)); kv(c, 'Match', i.match_state); kv(c, 'Source', sourceLabel(i.lead && i.lead.source));
+    for (const [k, v] of Object.entries(i.lead || {})) if (!['source', 'id'].includes(k) && v != null) kv(c, k, v);
+    if (x.unit && x.opportunity.financing_selected) c.append(btn('Draft lender email (Gary)', async () => { const r = await api('create_draft', { opportunity_id: id, inquiry_id: i.id }); if (!r.policy.pass) say('Draft held by copy policy: ' + r.policy.violations.map(v => v.rule + ' ' + v.detail).join('; '), 'warn'); await showDetail(id); }));
+    d.append(c);
+  }
+  if (x.drafts.length) d.append(el('h3', 'Lender drafts (copy and send from your own e-mail)'));
   for (const dr of x.drafts) {
     const c = el('div', null, 'card');
     kv(c, 'State', LABELS[dr.state] || dr.state); kv(c, 'Version', dr.version); kv(c, 'From', dr.from); kv(c, 'To', (dr.to || []).join(', ')); kv(c, 'Cc', (dr.cc || []).join(', '));
     kv(c, 'Subject', dr.subject); c.append(el('pre', dr.body)); kv(c, 'Content hash', dr.current_hash); kv(c, 'Approved hash', dr.approval_hash);
     if (dr.delivery) { kv(c, 'Delivery', LABELS[dr.delivery.label] || dr.delivery.label); kv(c, 'Provider message id', dr.delivery.provider_message_id); }
     if (ME.owner_actions_allowed && dr.state === 'awaiting_owner')
-      c.append(btn('Approve this exact version', async () => { await api('approve_draft', { draft_id: dr.id, presented_hash: dr.current_hash }); showDetail(id); }));
-    if (ME.owner_actions_allowed && dr.state === 'owner_approved')
-      c.append(btn('Send…', async () => { if (prompt('Type SEND to email ' + (dr.to || []).join(', ') + ' now') !== 'SEND') return; const r = await api('send_draft', { draft_id: dr.id, opportunity_id: id, confirm: 'SEND' }); alert(r.ok ? 'Provider accepted. Lender receipt is not confirmed.' : r.error); showDetail(id); }, 'danger'));
+      c.append(btn('Approve this exact version', async () => { await api('approve_draft', { draft_id: dr.id, presented_hash: dr.current_hash }); await showDetail(id); }));
+    if (ME.owner_actions_allowed && ME.send_enabled && dr.state === 'owner_approved')   // sending is disabled: the button is not shown at all
+      c.append(btn('Send…', async () => { if (prompt('Type SEND to email ' + (dr.to || []).join(', ') + ' now') !== 'SEND') return; const r = await api('send_draft', { draft_id: dr.id, opportunity_id: id, confirm: 'SEND' }); say(r.ok ? 'Provider accepted. Lender receipt is not confirmed.' : r.error); await showDetail(id); }, 'danger'));
     if (ME.owner_actions_allowed && dr.delivery && dr.delivery.label === 'outcome_unknown_reconcile') {
-      c.append(btn('Reconcile: provider shows SENT', async () => { const pid = prompt('Provider message id from the Resend dashboard (recorded as Owner-reported, not provider-attested):'); if (!pid) return; await api('reconcile_send', { draft_id: dr.id, outcome: 'sent', provider_message_id: pid }); showDetail(id); }));
-      c.append(btn('Reconcile: NOT sent', async () => { await api('reconcile_send', { draft_id: dr.id, outcome: 'failed', note: 'owner: not in provider log' }); showDetail(id); }));
+      c.append(btn('Reconcile: provider shows SENT', async () => { const pid = prompt('Provider message id from the Resend dashboard (recorded as Owner-reported, not provider-attested):'); if (!pid) return; await api('reconcile_send', { draft_id: dr.id, outcome: 'sent', provider_message_id: pid }); await showDetail(id); }));
+      c.append(btn('Reconcile: NOT sent', async () => { await api('reconcile_send', { draft_id: dr.id, outcome: 'failed', note: 'owner: not in provider log' }); await showDetail(id); }));
     }
     d.append(c);
   }
   d.append(el('h3', 'Activity'));
-  for (const a of x.activities) d.append(el('div', a.occurred_at + ' — ' + a.kind + ' — ' + (LABELS[a.label] || a.label)));
+  for (const a of (x.activities || []).slice().reverse()) {
+    const parts = [fmt(a.occurred_at), KINDS[a.kind] || a.kind];
+    if (a.from_stage) parts.push((STAGES[a.from_stage] || a.from_stage) + ' → ' + (STAGES[a.to_stage] || a.to_stage));
+    if (a.recipient) parts.push('to ' + a.recipient); if (a.method) parts.push('by ' + a.method);
+    parts.push(a.reported_by === 'marketplace_seat' ? 'reported by the Marketplace referral' : (LABELS[a.label] || a.label));
+    const row = el('div', parts.join(' — ')); if (a.body) row.append(el('div', a.body, 'mut')); d.append(row);
+  }
 }
+
 async function showExceptions() {
   const list = document.getElementById('list'); list.replaceChildren(el('p', 'Loading…', 'mut'));
   const x = await api('exceptions'); list.replaceChildren();
   const sec = (t) => list.append(el('h3', t));
-  sec('Intake'); kv(list, 'Pending in queue', x.queue_pending);
-  if (ME.owner_actions_allowed) list.append(btn('Process next queued lead (manual, 1)', async () => { const r = await api('process_queue', { limit: 1 }); alert(JSON.stringify(r)); showExceptions(); }));
+  sec('Intake');
+  list.append(el('div', 'New leads waiting: ' + (x.new_waiting == null ? x.queue_pending : x.new_waiting), 'big'));
+  if (x.parked_backlog) list.append(el('div', 'Historical backlog parked: ' + x.parked_backlog + ' (not processed)', 'mut'));
+  if (x.errors) list.append(el('div', 'Needing attention: ' + x.errors, 'warn'));
+  if (!x.processing_enabled) list.append(el('p', 'Processing is on hold until the first-lead check is complete.', 'warn'));
+  else if (ME.owner_actions_allowed) list.append(btn('Process new leads now', async () => { const r = await api('process_queue', { limit: 25 }); const b = document.getElementById('banner'); b.replaceChildren(); for (const l of processedLines(r)) b.append(el('div', l)); if (!processedLines(r).length) say('Nothing new to process.'); await showExceptions(); }));
   for (const q of x.queue) list.append(el('div', q.state + ' — attempts ' + q.attempts + ' — ' + (q.last_error || ''), 'warn'));
-  sec('Ambiguous contacts'); for (const a of x.ambiguous_contacts) { const r = el('div', a.received_at + ' — ' + a.reason, 'row'); r.onclick = () => showDetail(a.opportunity_id); list.append(r); }
+  sec('Ambiguous contacts'); for (const a of x.ambiguous_contacts) { const r = el('div', fmt(a.received_at) + ' — ' + a.reason, 'row'); r.onclick = () => showDetail(a.opportunity_id); list.append(r); }
   sec('Held drafts / deliveries'); for (const h of x.held_drafts) list.append(el('div', 'Draft held by copy policy: ' + h.draft_id));
   for (const dl of x.deliveries_needing_action) list.append(el('div', (LABELS[dl.label] || dl.label) + ' — draft ' + dl.draft_id, 'warn'));
   for (const c of (x.expired_unrecorded_claims || [])) list.append(el('div', 'Send claimed but no outcome recorded (claim expired) — reconcile draft ' + c.draft_id, 'warn'));
-  sec('Lender recipients');
-  for (const r of x.recipients) { const row = el('div', r.name + ' — ' + r.status); if (ME.owner_actions_allowed && r.status === 'pending_verification') row.append(btn('Verify…', async () => { const s = prompt('Verification source (e.g. owner_attestation: confirmed address with lender):'); if (!s) return; await api('verify_recipient', { recipient_id: r.id, source: s }); showExceptions(); })); list.append(row); }
-  sec('Lender assignments');
-  for (const a of x.lenders) { const row = el('div', a.dealer + ' → ' + a.lender + ' — ' + a.status + (a.tts ? ' (TTS: contract basis required)' : ''));
-    if (ME.owner_actions_allowed && a.status === 'pending_owner_approval') row.append(btn('Activate…', async () => { const ref = prompt('Owner approval reference:'); if (!ref) return; const c = a.tts ? prompt('TTS contractual-basis reference:') : null; if (a.tts && !c) return; await api('activate_assignment', { assignment_id: a.assignment_id, approval_ref: ref, contract_ref: c }); showExceptions(); }));
+  sec('Lender setup');
+  list.append(el('p', 'Step 1: confirm each lender\'s address with the lender. Step 2: switch on the dealer → lender routes. Drafts are copied and sent by you; the CRM sends nothing.', 'mut'));
+  for (const r of x.recipients) { const row = el('div', r.name + ' — ' + r.status);
+    if (ME.owner_actions_allowed && r.status === 'pending_verification') row.append(btn('Confirm address (checked with lender)', async () => {
+      if (!confirm('Confirm you checked ' + r.name + '\'s address directly with the lender?')) return;
+      await api('verify_recipient', { recipient_id: r.id, source: 'owner_attestation:' + new Date().toISOString().slice(0, 10) }); await showExceptions(); }));
+    list.append(row); }
+  const ready = x.lenders.filter((a) => a.status === 'pending_owner_approval' && a.recipient_status === 'verified' && !a.tts);
+  if (ME.owner_actions_allowed && ready.length) list.append(btn('Switch on ' + ready.length + ' route(s) per Owner roster', async () => {
+    const ref = prompt('Owner approval reference (e.g. OWNER-ROSTER-2026-11-10):'); if (!ref) return;
+    const r = await api('activate_assignments_bulk', { assignment_ids: ready.map((a) => a.assignment_id), approval_ref: ref }); say(r.activated + ' route(s) switched on.', 'okc'); await showExceptions(); }));
+  for (const a of x.lenders) { const row = el('div', a.dealer + ' → ' + a.lender + ' — ' + a.status + (a.recipient_status !== 'verified' ? ' (confirm the lender first)' : '') + (a.tts ? ' (TTS: contract basis required)' : ''));
+    if (ME.owner_actions_allowed && a.status === 'pending_owner_approval' && a.tts) row.append(btn('Switch on…', async () => { const ref = prompt('Owner approval reference:'); if (!ref) return; const c = prompt('TTS contractual-basis reference:'); if (!c) return; await api('activate_assignment', { assignment_id: a.assignment_id, approval_ref: ref, contract_ref: c }); await showExceptions(); }));
     list.append(row); }
 }
 async function showContacts() {
@@ -119,10 +220,12 @@ async function showContacts() {
     for (const c of contacts) out.append(el('div', [c.name, c.phone, c.email].filter(Boolean).join(' — '), 'row')); }));
   list.append(el('p', 'Manual/other contacts stay in the main Admin Contacts list.', 'mut'));
 }
+const VIEWS = { inbox: showInbox, exceptions: showExceptions, contacts: showContacts };
 document.querySelectorAll('header button[data-view]').forEach((b) => b.onclick = () => {
-  document.querySelectorAll('header button[data-view]').forEach((x) => x.classList.toggle('on', x === b));
-  ({ inbox: showInbox, exceptions: showExceptions, contacts: showContacts })[b.dataset.view]().catch((e) => alert(e.message));
+  VIEW = b.dataset.view; document.querySelectorAll('header button[data-view]').forEach((x) => x.classList.toggle('on', x === b));
+  VIEWS[VIEW]().catch((e) => say(e.message, 'warn'));
 });
-(async () => { try { ME = await api('me'); document.getElementById('who').textContent = 'Role: ' + ME.role + ' · ' + ME.aal + (ME.owner_actions_allowed || ME.role !== 'owner' ? '' : ' · Owner actions need MFA') + (ME.send_enabled ? '' : ' · sending disabled'); await showInbox(); } catch (e) { document.getElementById('list').replaceChildren(el('p', e.message, 'warn')); } })();
+document.getElementById('refresh').onclick = async () => { await processOnOpen(); await VIEWS[VIEW]().catch((e) => say(e.message, 'warn')); };
+(async () => { try { ME = await api('me'); document.getElementById('who').textContent = 'Role: ' + ME.role + ' · ' + ME.aal + (ME.owner_actions_allowed || ME.role !== 'owner' ? '' : ' · Owner actions are not available for this sign-in') + (ME.send_enabled ? '' : ' · sending disabled') + (ME.processing_enabled ? '' : ' · processing on hold'); await processOnOpen(); await showInbox(); } catch (e) { document.getElementById('list').replaceChildren(el('p', e.message, 'warn')); } })();
 </script>
 </body></html>
