@@ -20,7 +20,7 @@ main{display:grid;grid-template-columns:minmax(260px,1fr) 2fr;gap:12px;padding:1
 </style></head>
 <body>
 <header><h1>Torque Hub CRM</h1>
-<button data-view="inbox" class="on">Inbox</button><button data-view="exceptions">Exceptions</button><button data-view="contacts">Contacts</button>
+<button data-view="inbox" class="on">Inbox</button><button data-view="exceptions">Exceptions</button><button data-view="contacts">Contacts</button><button data-view="totals">Lead totals</button>
 <button id="refresh">Refresh</button><span id="newbadge"></span>
 <span id="who" class="mut"></span></header>
 <div id="banner"></div>
@@ -190,6 +190,14 @@ async function showExceptions() {
   sec('Intake');
   list.append(el('div', 'New leads waiting: ' + (x.new_waiting == null ? x.queue_pending : x.new_waiting), 'big'));
   if (x.parked_backlog) list.append(el('div', 'Historical backlog parked: ' + x.parked_backlog + ' (not processed)', 'mut'));
+  const hm = x.historical_marketplace;
+  if (hm && hm.imported) {
+    list.append(el('div', 'Historical Facebook Marketplace records: ' + hm.imported + ' (reporting only, not processed)', 'mut'));
+    if (hm.with_new_activity) {
+      list.append(el('div', 'Historical Marketplace records with new buyer activity: ' + hm.with_new_activity + ' — still parked; answer in the Marketplace inbox', 'warn'));
+      for (const r of hm.records) list.append(el('div', r.leads_log_record + ' — ' + r.seller_code + ' — last activity ' + fmt(r.last_activity_at) + ' — ' + r.updates + ' update(s)', 'mut'));
+    }
+  }
   if (x.errors) list.append(el('div', 'Needing attention: ' + x.errors, 'warn'));
   if (!x.processing_enabled) list.append(el('p', 'Processing is on hold until the first-lead check is complete.', 'warn'));
   else if (ME.owner_actions_allowed) list.append(btn('Process new leads now', async () => { const r = await api('process_queue', { limit: 25 }); const b = document.getElementById('banner'); b.replaceChildren(); for (const l of processedLines(r)) b.append(el('div', l)); if (!processedLines(r).length) say('Nothing new to process.'); await showExceptions(); }));
@@ -220,7 +228,22 @@ async function showContacts() {
     for (const c of contacts) out.append(el('div', [c.name, c.phone, c.email].filter(Boolean).join(' — '), 'row')); }));
   list.append(el('p', 'Manual/other contacts stay in the main Admin Contacts list.', 'mut'));
 }
-const VIEWS = { inbox: showInbox, exceptions: showExceptions, contacts: showContacts };
+async function showTotals() {
+  const list = document.getElementById('list'); list.replaceChildren(el('p', 'Loading…', 'mut'));
+  const d = document.getElementById('detail'); d.replaceChildren(el('p', 'Counts only. One lead = one website/finance form or one eligible Marketplace record. Test leads excluded.', 'mut'));
+  const to = new Date(); const from = new Date(to.getTime() - 30 * 86400000); const iso = (x) => x.toISOString().slice(0, 10);
+  const t = await api('lead_totals', { from: iso(from), to: iso(to) }); list.replaceChildren();
+  const L = t.lifetime;
+  list.append(el('h3', 'Lifetime'), el('div', 'Leads: ' + L.leads, 'big'), el('div', 'Unique buyers (by verified phone/e-mail): ' + L.unique_buyers_by_verified_contact),
+    el('div', 'Historical Marketplace (reporting only): ' + L.historical_marketplace + ' · inquiry date unknown: ' + L.date_unknown + ' · flagged possible duplicates: ' + L.flagged_possible_duplicates, 'mut'));
+  const ok = t.parity.sources_sum_equals_lifetime && t.parity.dealers_sum_equals_lifetime && t.parity.months_plus_unknown_equals_lifetime;
+  list.append(el('div', ok ? 'Totals reconcile (sources, dealers, months).' : 'Totals do NOT reconcile — tell CRM Tech.', ok ? 'okc' : 'warn'));
+  list.append(el('h3', 'By source')); for (const s of t.by_source) list.append(el('div', s.label + ': ' + s.leads));
+  list.append(el('h3', 'By dealer')); for (const s of t.by_dealer) list.append(el('div', s.dealer + ': ' + s.leads + (s.marketplace ? ' (Marketplace ' + s.marketplace + ')' : '')));
+  list.append(el('h3', 'By month')); for (const s of t.by_month) list.append(el('div', (s.month || 'Date unknown') + ': ' + s.leads + (s.marketplace ? ' (Marketplace ' + s.marketplace + ')' : '')));
+  list.append(el('h3', 'Last 30 days')); for (const s of t.by_day) list.append(el('div', s.day + ': ' + s.leads + (s.marketplace ? ' (Marketplace ' + s.marketplace + ')' : '')));
+}
+const VIEWS = { inbox: showInbox, exceptions: showExceptions, contacts: showContacts, totals: showTotals };
 document.querySelectorAll('header button[data-view]').forEach((b) => b.onclick = () => {
   VIEW = b.dataset.view; document.querySelectorAll('header button[data-view]').forEach((x) => x.classList.toggle('on', x === b));
   VIEWS[VIEW]().catch((e) => say(e.message, 'warn'));

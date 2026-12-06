@@ -103,6 +103,10 @@ const OPS = {
     const ids = Array.isArray(data.assignment_ids) ? data.assignment_ids.map(String).slice(0, 50) : [];
     return json(200, await rpc('crm_api_activate_assignments_bulk', { p_assignments: ids, p_approval_ref: String(data.approval_ref || '') }));
   },
+  async lead_totals({ rpc, data }) {                                        // MP1: owner-only counts (lifetime, month, day window <= 92, source, dealer)
+    const iso = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null);
+    return json(200, await rpc('crm_api_lead_totals', { p_from: iso(data.from), p_to: iso(data.to) }));
+  },
   async activate_assignment({ rpc, data }) {
     return json(200, { result: await rpc('crm_api_activate_assignment', { p_assignment: data.assignment_id, p_approval_ref: String(data.approval_ref || ''), p_contract_ref: data.contract_ref || null }) });
   },
