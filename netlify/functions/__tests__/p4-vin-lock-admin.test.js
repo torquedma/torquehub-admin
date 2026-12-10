@@ -112,7 +112,7 @@ async function callServer(operation, data) {
   return { status: r.statusCode, body: JSON.parse(r.body) };
 }
 const DEALER = 'DeBary Truck Sales';
-const locked = () => ({ stock: 'DBT-7923', dealer: DEALER, vin: null, vin_locked: true, provenance: {} });
+const locked = () => ({ id: 'row-7923', stock: 'DBT-7923', dealer: DEALER, vin: null, vin_locked: true, provenance: {} });
 
 test('T14: ordinary Admin listing save cannot clear vin_locked, even when a stale client sends vin_locked:false', async () => {
   const db = makeDb({ inventory: [locked()] });

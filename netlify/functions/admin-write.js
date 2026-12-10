@@ -18,6 +18,17 @@ const INVENTORY_CREATE_FIELDS = [
   'location_city', 'location_state', 'location_zip',
 ];
 
+// Fields Admin never writes on a row carrying a governed Owner-adjudication marker. Mirrors the receiver's
+// ADJUDICATED_GUARD_FIELDS (torque-hub-site sync-truckpaper-background.js). 'hours' is not here: update_inventory
+// cannot write hours (not in INVENTORY_UPDATE_FIELDS). 'transmission' added 2026-12-09 (Chief 1 88620): the editor
+// sends it on every Save & Close, so without it an ordinary save would erase a governed transmission marker.
+const ADMIN_ADJUDICATED_GUARD_FIELDS = Object.freeze(['condition', 'mileage', 'transmission']);
+const ADJUDICATION_NORMALIZE = Object.freeze({
+  condition:    (v) => String(v).trim(),
+  mileage:      (v) => String(v).replace(/[\s,]/g, ''),
+  transmission: (v) => String(v).trim(),
+});
+
 const INVENTORY_UPDATE_FIELDS = [
   // filterStock and dealer are used as URL filters only — not forwarded to body.
   // stock IS included: caller may be changing the stock# (rename case).
@@ -302,15 +313,23 @@ async function handleUpdateInventory({ data, svcKey, userEmail }) {
   // Fetch existing provenance as the MERGE BASE. FAIL-SAFE: if this fetch fails, we must NOT
   // write provenance at all — writing from a null base on an UPDATE would replace the whole
   // provenance object with just the edited fields, clobbering untouched (incl. verified) facts.
-  // It is also the base for the condition-adjudication guard below, so it runs whenever the
-  // payload carries condition (every Save & Close sends it), even as a blank.
+  // It is also the base for the adjudication guard below. ADMIN-A1 (88640 amend): it runs for EVERY update_inventory,
+  // so every PATCH is bound to a verified row identity; a failed or unverifiable read refuses the save.
   let existingProv = null;
-  let existingCondition = null;
+  const existingCols = {};
   let existingProvFetchOk = false;
-  if (Object.keys(provFacts).length > 0 || 'condition' in payload) {
+  // ADMIN-A1 (Chief 2 88629; Chief 1 88640): a successful HTTP read is not a merge base. Exactly one well-formed row
+  // is required, carrying a valid immutable id, the SAME stock and dealer that were requested, and an explicitly
+  // present provenance property (an explicit null = a never-stamped row, valid; a missing property = unverified);
+  // zero, several, mismatched or malformed rows - and a failed read - refuse the save with nothing written, and the
+  // PATCH below is bound to the verified id as well as stock and dealer. Binding to the id does not remove concurrent-modification risk (no database
+  // mileage/transmission guard; GAP-A HOLD) - it only guarantees the guarded row is the row written.
+  let baseState = 'unread';   // unread | ok | none | ambiguous | malformed
+  let verifiedRowId = null;
+  {
     try {
       const getUrl = `${SUPABASE_URL}/rest/v1/inventory`
-        + `?select=provenance,condition`
+        + `?select=id,stock,dealer,provenance,${ADMIN_ADJUDICATED_GUARD_FIELDS.join(',')}`
         + `&stock=eq.${encodeURIComponent(data.filterStock.trim())}`
         + `&dealer=eq.${encodeURIComponent(data.dealer.trim())}`;
       const getRes = await fetch(getUrl, {
@@ -322,67 +341,89 @@ async function handleUpdateInventory({ data, svcKey, userEmail }) {
       });
       if (getRes.ok) {
         const rows = await getRes.json();
-        existingProv = (Array.isArray(rows) && rows[0] && rows[0].provenance) ? rows[0].provenance : null;
-        existingCondition = (Array.isArray(rows) && rows[0] && rows[0].condition != null) ? String(rows[0].condition) : null;
-        existingProvFetchOk = true;
+        const r0 = Array.isArray(rows) && rows.length === 1 ? rows[0] : null;
+        if (!Array.isArray(rows)) baseState = 'malformed';
+        else if (rows.length === 0) baseState = 'none';
+        else if (rows.length > 1) baseState = 'ambiguous';
+        else if (!r0 || typeof r0 !== 'object' || Array.isArray(r0) || r0.id == null || r0.id === ''
+                 || (typeof r0.id !== 'string' && typeof r0.id !== 'number')
+                 || String(r0.stock == null ? '' : r0.stock) !== data.filterStock.trim()
+                 || String(r0.dealer == null ? '' : r0.dealer) !== data.dealer.trim()
+                 || !Object.prototype.hasOwnProperty.call(r0, 'provenance')
+                 || (r0.provenance !== null && (typeof r0.provenance !== 'object' || Array.isArray(r0.provenance)))) baseState = 'malformed';
+        else {
+          baseState = 'ok';
+          verifiedRowId = r0.id;
+          existingProv = r0.provenance || null;
+          for (const f of ADMIN_ADJUDICATED_GUARD_FIELDS) existingCols[f] = r0[f] != null ? String(r0[f]) : null;
+          existingProvFetchOk = true;
+        }
       }
     } catch (e) { existingProvFetchOk = false; }
   }
+  if (!existingProvFetchOk && baseState === 'unread') {
+    console.warn(`[ADMIN-MERGE-BASE] admin-write update_inventory refused for stock=${data.filterStock} dealer=${data.dealer}: existing-row read failed`);
+    return { status: 503, body: { error: 'provenance_unavailable', message: 'This listing could not be read to verify the record being saved, so nothing was saved. Please try again.' } };
+  }
+  if (baseState === 'none') {
+    return { status: 409, body: { error: 'update_matched_no_row',
+      message: `${data.filterStock} was not found for ${data.dealer} (it may have been renamed or removed after it was opened). Nothing was saved.` } };
+  }
+  if (baseState === 'ambiguous' || baseState === 'malformed') {
+    console.warn(`[ADMIN-MERGE-BASE] admin-write update_inventory refused for stock=${data.filterStock} dealer=${data.dealer}: existing-row read was ${baseState}`);
+    return { status: baseState === 'ambiguous' ? 409 : 503, body: { error: baseState === 'ambiguous' ? 'row_identity_ambiguous' : 'row_identity_unverified',
+      message: `${data.filterStock} could not be matched to exactly one listing record, so nothing was saved. Please reopen the listing and try again.` } };
+  }
 
-  // CONDITION ADJUDICATION GUARD (Chief BIQ DATA FIRST amendment, 2026-10-11). provenance.condition.adjudication
-  // is created and released ONLY by governed, Owner-authorized SQL (see readAdjudication in lib/provenance.js).
-  // An ordinary save can never create it (provenance is not in the allowlists; stampFacts never emits it), and
-  // must never destroy it: an equal-trust overwrite stamp replaces the whole provenance.condition object. So on a
-  // marked row (the key is present: valid, inconsistent or malformed, an explicit null included) Admin never
-  // writes condition. A submitted condition that is blank, equals the held value, or equals the stored column (the
-  // value the editor loaded) is not a change and is dropped; a different condition is refused (409) with nothing
-  // written. If the base cannot be read the marker cannot be checked, so a save carrying condition is refused (503)
-  // instead of being written unguarded. This check is the friendly path; the database guard
-  // (fn_inventory_condition_adjudication_guard) is the control that also covers a marker created, changed or
-  // released after the read above.
-  if ('condition' in payload) {
-    if (!existingProvFetchOk) {
-      console.warn(`admin-write update_inventory: provenance unreadable for stock=${data.filterStock} dealer=${data.dealer} — save refused (condition adjudication cannot be checked).`);
-      return { status: 503, body: { error: 'provenance_unavailable', message: 'This listing could not be checked for an Owner-adjudicated condition, so nothing was saved. Please try again.' } };
+  // ADJUDICATION GUARD (condition: Chief BIQ DATA FIRST amendment, 2026-10-11; mileage: Chief 1 88594, 2026-12-09,
+  // same rule, mirroring the receiver's ADJUDICATED_GUARD_FIELDS). provenance[f].adjudication is created and released
+  // ONLY by governed, Owner-authorized SQL (see readAdjudication in lib/provenance.js). An ordinary save can never
+  // create it (provenance is not in the allowlists; stampFacts never emits it), and must never destroy it: an
+  // overwrite stamp that outranks or equals the stored trust replaces the whole provenance[f] object. So on a marked
+  // row (the key is present: valid, inconsistent or malformed, an explicit null included) Admin never writes that
+  // field. A submitted value that is blank, equals the held value, or equals the stored column (the value the editor
+  // loaded) is not a change and is dropped; a different value - higher or lower - is refused (409) with nothing
+  // written. If the base cannot be read the marker cannot be checked, so a save carrying a guarded field is refused
+  // (503) instead of being written unguarded. For condition this is the friendly path; the database guard
+  // (fn_inventory_condition_adjudication_guard) is the control that also covers a marker created, changed or released
+  // after the read above. Mileage has no database twin (GAP-A HOLD). Mileage compares digits only: the editor
+  // formats the field with thousands separators ("136,391") while the column and marker hold "136391".
+  for (const f of ADMIN_ADJUDICATED_GUARD_FIELDS) {
+    if (!(f in payload)) continue;
+    const label = f === 'condition' ? 'condition' : f === 'mileage' ? 'Mileage' : 'Transmission';
+    const adj = readAdjudication(existingProv && existingProv[f]);
+    if (adj.state === 'none') continue;
+    const norm = ADJUDICATION_NORMALIZE[f];
+    const fact = existingProv[f];
+    const held = adj.state === 'malformed' ? (fact.value == null ? '' : String(fact.value)) : adj.marker.value;
+    const existingCol = existingCols[f];
+    const incoming = payload[f] == null ? '' : norm(payload[f]);
+    if (incoming !== '' && incoming !== norm(held) && (existingCol == null || incoming !== norm(existingCol))) {
+      console.warn(`[ADJUDICATED-${f.toUpperCase()}] admin-write refused stock=${data.filterStock} dealer=${data.dealer}: ${f} is held (${adj.state}); incoming "${incoming}"`);
+      const message = adj.state === 'valid'
+        ? `${label.charAt(0).toUpperCase() + label.slice(1)} on ${data.filterStock} is Owner-adjudicated as "${held}" and can only be changed by a governed release. Nothing was saved.`
+        : `${label.charAt(0).toUpperCase() + label.slice(1)} on ${data.filterStock} is held for a governed reconcile of its Owner-adjudication marker and can only be changed by governed SQL. Nothing was saved.`;
+      return { status: 409, body: { error: `${f}_adjudicated`, adjudicated_value: held, adjudication_state: adj.state, message } };
     }
-    const adj = readAdjudication(existingProv && existingProv.condition);
-    if (adj.state !== 'none') {
-      const fact = existingProv.condition;
-      const held = adj.state === 'malformed' ? (fact.value == null ? '' : String(fact.value)) : adj.marker.value;
-      const incoming = payload.condition == null ? '' : String(payload.condition).trim();
-      if (incoming !== '' && incoming !== held && incoming !== existingCondition) {
-        console.warn(`[ADJUDICATED-CONDITION] admin-write refused stock=${data.filterStock} dealer=${data.dealer}: condition is held (${adj.state}); incoming "${incoming}"`);
-        const message = adj.state === 'valid'
-          ? `Condition on ${data.filterStock} is Owner-adjudicated as "${held}" and can only be changed by a governed release. Nothing was saved.`
-          : `Condition on ${data.filterStock} is held for a governed reconcile of its Owner-adjudication marker and can only be changed by governed SQL. Nothing was saved.`;
-        return { status: 409, body: { error: 'condition_adjudicated', adjudicated_value: held, adjudication_state: adj.state, message } };
-      }
-      if (adj.state !== 'valid') {
-        console.warn(`[ADJUDICATION-${adj.state.toUpperCase()}] admin-write stock=${data.filterStock} dealer=${data.dealer}: ${adj.reason}; condition held, governed reconcile required`);
-      } else if (existingCondition !== held) {
-        console.warn(`[ADJUDICATION-INCONSISTENT] admin-write stock=${data.filterStock} dealer=${data.dealer}: column "${existingCondition}" is not the adjudicated "${held}"; condition held, governed reconcile required`);
-      }
-      delete payload.condition;
-      delete provFacts.condition;
+    if (adj.state !== 'valid') {
+      console.warn(`[ADJUDICATION-${adj.state.toUpperCase()}] admin-write stock=${data.filterStock} dealer=${data.dealer}: ${adj.reason}; ${f} held, governed reconcile required`);
+    } else if (existingCol !== held) {
+      console.warn(`[ADJUDICATION-INCONSISTENT] admin-write stock=${data.filterStock} dealer=${data.dealer}: column "${existingCol}" is not the adjudicated "${held}"; ${f} held, governed reconcile required`);
     }
+    delete payload[f];
+    delete provFacts[f];
   }
 
   if (Object.keys(provFacts).length > 0) {
-    if (existingProvFetchOk) {
-      // Merge from the real base (existingProv may legitimately be null for a never-stamped row —
-      // that's a genuine first-write, which is correct).
-      payload.provenance = stampFacts(existingProv, provFacts, { source: 'human_admin', trust: 'attributed', actor: userEmail, mode: 'overwrite' });
-    } else {
-      // Fetch failed — leave payload.provenance UNSET so the PATCH does not touch the provenance
-      // column. Values still update; provenance is preserved as-is and re-established on the next
-      // successful edit or dx/sync pass.
-      console.warn(`admin-write update_inventory: existing-provenance fetch failed for stock=${data.filterStock} dealer=${data.dealer} — skipping provenance write to avoid clobber.`);
-    }
+    // Merge from the verified base (existingProv may legitimately be null for a never-stamped row -
+    // that's a genuine first-write, which is correct). A failed or unverified read never reaches here (refused above).
+    payload.provenance = stampFacts(existingProv, provFacts, { source: 'human_admin', trust: 'attributed', actor: userEmail, mode: 'overwrite' });
   }
 
   const url = `${SUPABASE_URL}/rest/v1/inventory`
     + `?stock=eq.${encodeURIComponent(data.filterStock.trim())}`
     + `&dealer=eq.${encodeURIComponent(data.dealer.trim())}`
+    + `&id=eq.${encodeURIComponent(String(verifiedRowId))}`   // ADMIN-A1 (88643): always bound; an unverified base never reaches here
     + `&select=stock`;
 
   const res = await fetch(url, {

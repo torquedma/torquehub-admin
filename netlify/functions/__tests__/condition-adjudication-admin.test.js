@@ -84,7 +84,7 @@ const GOLF_NOW = { as_of: '2026-10-01', notes: ['Owner confirmed this golf cart 
   claims: [{ note: 'Source sandhills_direct reported Used.', trust: 'attributed', value: 'Used', source: 'sandhills_direct', relation: 'contextualizes' }],
   source: 'human_admin' };
 const GOLF_MARKED = Object.assign(clone(GOLF_NOW), { adjudication: clone(MARKER) });
-const golf = (cond) => ({ stock: 'MPX-230981', dealer: IMPEX, condition: 'New', price: '12000', engine: '', vin: 'LQ202501718',
+const golf = (cond) => ({ id: 'row-230981', stock: 'MPX-230981', dealer: IMPEX, condition: 'New', price: '12000', engine: '', vin: 'LQ202501718',
   provenance: { condition: clone(cond), vin: { as_of: '2026-10-01', trust: 'attributed', value: 'LQ202501718', source: 'sandhills_direct' } } });
 // The keys saveListingEdits sends on every Save & Close (index.html SAVE-EXISTING-WRITES), with this row's values.
 const saveAndClose = (over) => Object.assign({ filterStock: 'MPX-230981', dealer: IMPEX, year: '2025', make: 'SDLANCH', model: 'SDLGC100',
@@ -258,13 +258,13 @@ test('C1: provenance unreadable + payload carries condition → 503, nothing wri
   assert.equal(patchOf(db).length, 0);
 });
 
-test('C2: provenance unreadable + payload WITHOUT condition → existing fail-safe preserved (values written, provenance untouched)', async () => {
+test('C2 (Chief 1 88643, ADMIN-A1 identity contract): provenance unreadable + payload WITHOUT condition → refused 503, NOTHING written (the stock/dealer-only fail-safe bypass is removed)', async () => {
   const db = makeDb({ inventory: [golf(GOLF_MARKED)] }, { failGet: true });
   const r = await callServer('update_inventory', { filterStock: 'MPX-230981', dealer: IMPEX, price: '11000', make: 'SDLANCH' });
-  assert.equal(r.status, 200);
-  const [w] = patchOf(db);
-  assert.equal(w.body.price, '11000');
-  assert.ok(!('provenance' in w.body));
+  assert.equal(r.status, 503);
+  assert.equal(r.body.error, 'provenance_unavailable');
+  assert.equal(patchOf(db).length, 0);
+  assert.equal(db.tables.inventory[0].price, '12000');
   assert.deepEqual(db.tables.inventory[0].provenance.condition, GOLF_MARKED);
 });
 
